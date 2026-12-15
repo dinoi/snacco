@@ -1,6 +1,13 @@
 import { z } from "zod";
 import fs from "fs";
+import os from "os";
 import path from "path";
+import {
+  probeVideo,
+  exceedsDeliverySpec,
+  transcodeToDeliverySpec,
+  describeProbe,
+} from "./videoProcessing";
 const COOKIE_NAME = "session_token";
 
 import { systemRouter } from "./_core/systemRouter";
@@ -252,29 +259,78 @@ export const appRouter = router({
           }
           let fullBuffer = Buffer.concat(parts);
 
-          // Move moov atom to front (fast-start) for instant playback
-          // Only process files under 200MB to stay within 512MB Railway RAM limit
-          const MAX_FASTSTART_SIZE = 200 * 1024 * 1024;
-          if (fullBuffer.length <= MAX_FASTSTART_SIZE && (input.mimeType === "video/mp4" || !input.mimeType)) {
+          // ── Phase 3 fix 2: server-side transcode safety net ──────────
+          // Same enforcement as /api/upload-video: probe the reassembled
+          // file and transcode with ffmpeg if it exceeds the delivery
+          // spec (~2.5 Mbps H.264 + AAC, max 1080x1920, faststart MP4),
+          // so a client-compression bypass can no longer put a raw
+          // camera original into storage.
+          let effectiveMime = input.mimeType || "video/mp4";
+          let effectiveName = input.fileName;
+          let wasTranscoded = false;
+          const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "snacco-chunk-"));
+          try {
+            const inPath = path.join(workDir, "input.bin");
+            const outPath = path.join(workDir, "delivery.mp4");
+            fs.writeFileSync(inPath, fullBuffer);
             try {
-              const { faststart } = await import("@fyreware/moov-faststart");
-              const optimized = faststart(fullBuffer);
-              if (optimized && optimized.length > 0) {
-                fullBuffer = Buffer.from(optimized);
-                console.log(`[ChunkedUpload] Moov atom moved to front (${(fullBuffer.length / 1024 / 1024).toFixed(1)}MB)`);
+              const probe = await probeVideo(inPath);
+              const { exceeds, reasons } = exceedsDeliverySpec(probe);
+              if (exceeds) {
+                const t0 = Date.now();
+                await transcodeToDeliverySpec(inPath, outPath);
+                fullBuffer = fs.readFileSync(outPath);
+                wasTranscoded = true;
+                effectiveMime = "video/mp4";
+                effectiveName = effectiveName.replace(/\.[^.]+$/, "") + ".mp4";
+                console.log(
+                  `[ChunkedUpload] Transcoded to delivery spec (${reasons.join("; ")}) in ${((Date.now() - t0) / 1000).toFixed(1)}s`
+                );
+              } else {
+                console.log(
+                  `[ChunkedUpload] Already within delivery spec — no transcode (${describeProbe(probe)})`
+                );
               }
             } catch (e) {
-              console.warn("[ChunkedUpload] Fast-start skipped:", (e as Error).message);
+              console.warn(
+                "[ChunkedUpload] Delivery-spec probe/transcode failed, uploading original:",
+                (e as Error).message
+              );
             }
-          } else if (fullBuffer.length > MAX_FASTSTART_SIZE) {
-            console.log(`[ChunkedUpload] Skipping fast-start for large file (${(fullBuffer.length / 1024 / 1024).toFixed(1)}MB > 200MB)`);
+
+            // Move moov atom to front (fast-start) for instant playback.
+            // Phase 3 fix 1: gate now accepts video/quicktime as well as
+            // video/mp4. Skipped when transcoded (ffmpeg wrote +faststart).
+            // Only process files under 200MB to stay within 512MB Railway RAM limit
+            if (!wasTranscoded) {
+              const MAX_FASTSTART_SIZE = 200 * 1024 * 1024;
+              if (
+                fullBuffer.length <= MAX_FASTSTART_SIZE &&
+                (effectiveMime === "video/mp4" || effectiveMime === "video/quicktime" || !input.mimeType)
+              ) {
+                try {
+                  const { faststart } = await import("@fyreware/moov-faststart");
+                  const optimized = faststart(fullBuffer);
+                  if (optimized && optimized.length > 0) {
+                    fullBuffer = Buffer.from(optimized);
+                    console.log(`[ChunkedUpload] Moov atom moved to front (${(fullBuffer.length / 1024 / 1024).toFixed(1)}MB)`);
+                  }
+                } catch (e) {
+                  console.warn("[ChunkedUpload] Fast-start skipped:", (e as Error).message);
+                }
+              } else if (fullBuffer.length > MAX_FASTSTART_SIZE) {
+                console.log(`[ChunkedUpload] Skipping fast-start for large file (${(fullBuffer.length / 1024 / 1024).toFixed(1)}MB > 200MB)`);
+              }
+            }
+          } finally {
+            try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
           }
 
-          const safeName = input.fileName.replace(/[^a-zA-Z0-9._-]/g, "_");
+          const safeName = effectiveName.replace(/[^a-zA-Z0-9._-]/g, "_");
           const inputKey = `videos/${ctx.user.id}/${input.type}/${Date.now()}_${safeName}`;
 
           // storagePut appends its own hash suffix and returns the real { key, url }
-          const { key: storedKey, url } = await storage.storagePut(inputKey, fullBuffer, input.mimeType || "video/mp4");
+          const { key: storedKey, url } = await storage.storagePut(inputKey, fullBuffer, effectiveMime);
 
           // Clean up temp files
           try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
