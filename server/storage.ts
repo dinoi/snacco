@@ -99,23 +99,51 @@ export async function storageGet(
   return { key, url: `/manus-storage/${key}` };
 }
 
+// ─── Phase 3 fix 3: presigned-URL cache ─────────────────────────────────────
+// SigV4 presigning embeds the mint timestamp in the URL, so minting a fresh
+// URL on every call produces a DIFFERENT URL every second for the same
+// object. Browsers key their HTTP cache by full URL, so the feed's previous
+// behavior (mint on every resolveVideoUrl call) made the objects'
+// `Cache-Control: immutable, max-age=31536000` useless — every feed open
+// re-downloaded every video in full. Cache the minted URL per key and only
+// re-mint when less than 1 hour of its validity remains, so repeated feed
+// calls return the IDENTICAL URL and browser caches can finally hit.
+const SIGNED_URL_REMINT_THRESHOLD_MS = 60 * 60 * 1000; // 1 hour
+const signedUrlCache = new Map<
+  string,
+  { url: string; expiresAtMs: number }
+>();
+
 /**
  * Get a presigned URL for a stored file (for private access).
+ * Returns the cached URL for the key while it still has >1h of validity.
  */
 export async function storageGetSignedUrl(
   relKey: string,
   expiresIn = 3600
 ): Promise<string> {
+  const key = normalizeKey(relKey);
+  const cacheKey = `${expiresIn}:${key}`;
+  const now = Date.now();
+  const hit = signedUrlCache.get(cacheKey);
+  if (hit && hit.expiresAtMs - now > SIGNED_URL_REMINT_THRESHOLD_MS) {
+    return hit.url;
+  }
+
   const s3 = getS3Client();
   const bucket = ENV.railwayStorageBucket;
-  const key = normalizeKey(relKey);
 
   const command = new GetObjectCommand({
     Bucket: bucket,
     Key: key,
   });
 
-  return getSignedUrl(s3, command, { expiresIn });
+  const url = await getSignedUrl(s3, command, { expiresIn });
+  signedUrlCache.set(cacheKey, {
+    url,
+    expiresAtMs: now + expiresIn * 1000,
+  });
+  return url;
 }
 
 /**
