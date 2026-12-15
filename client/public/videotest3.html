@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Snacco diagnostic v3</title>
+<style>body{background:#111;color:#fff;font-family:-apple-system,sans-serif;margin:16px} video{width:100%;max-height:32vh;background:#000} pre{white-space:pre-wrap;font-size:11px;background:#222;padding:8px;min-height:100px}</style>
+</head><body>
+<h2>Diagnostic v3: two loading methods</h2>
+<h3>A. Exactly like the app feed (muted attribute only, play on canplay)</h3>
+<video id="a" muted loop playsinline webkit-playsinline="true" preload="auto"></video>
+<pre id="loga">starting
+</pre>
+<h3>B. Same, but JavaScript also sets the muted property directly</h3>
+<video id="b" muted loop playsinline webkit-playsinline="true" preload="auto"></video>
+<pre id="logb">starting
+</pre>
+<script>
+var SRC="https://t3.storageapi.dev/recorded-pantry-hcc-zp-t6/videos/1/demo/1797323814433_fish-demo-tv_35925829.mp4?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Content-Sha256=UNSIGNED-PAYLOAD&X-Amz-Credential=tid_XnYyfhFnjUbOzdRHXUwbmVUDFJoGhYHmPOBcrEdOfdbZvrjTqm%2F20261215%2Fsjc%2Fs3%2Faws4_request&X-Amz-Date=20261215T083715Z&X-Amz-Expires=86400&X-Amz-Signature=5703edd441e017287602e0c09bf08290c6c79a9f753d0d79ed30375057546a6a&X-Amz-SignedHeaders=host&x-amz-checksum-mode=ENABLED&x-id=GetObject";
+function wire(id, logId, setMutedProp){
+  var v=document.getElementById(id);
+  var el=document.getElementById(logId);
+  function log(m){ el.textContent += m + "\n"; }
+  ['loadstart','loadedmetadata','loadeddata','canplay','playing','waiting','stalled','suspend','error'].forEach(function(ev){
+    v.addEventListener(ev, function(){ log(ev + " rs=" + v.readyState + " ns=" + v.networkState); });
+  });
+  if (setMutedProp){ v.muted = true; v.defaultMuted = true; }
+  log("muted property = " + v.muted + ", defaultMuted = " + v.defaultMuted);
+  v.addEventListener('canplay', function(){
+    log("canplay -> calling play()");
+    v.play().then(function(){ log("play() resolved"); }).catch(function(e){ log("play() REJECTED: " + e.name); });
+  });
+  v.src = SRC;
+  setInterval(function(){ log("tick rs=" + v.readyState + " paused=" + v.paused + " ct=" + v.currentTime.toFixed(2) + (v.error ? " err=" + v.error.code : "")); }, 3000);
+}
+wire('a','loga',false);
+wire('b','logb',true);
+</script>
+</body></html>
