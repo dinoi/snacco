@@ -53,11 +53,17 @@ function FeedCard({
     if (!video) return;
 
     if (isActive) {
-      // Wait for video to be ready before calling play
-      if (video.readyState >= 2) {
-        video.play().catch(() => {});
-      } else {
+      // iOS judges autoplay by the muted *property*, not the attribute
+      // React renders, so set both explicitly before every play attempt.
+      video.muted = true;
+      video.defaultMuted = true;
+      // Call play() immediately instead of waiting for canplay: iOS
+      // Safari may not buffer past metadata until play() is called,
+      // so waiting for canplay can deadlock at readyState 1.
+      video.play().catch(() => {});
+      if (video.readyState < 2) {
         const onReady = () => {
+          video.muted = true;
           video.play().catch(() => {});
           video.removeEventListener("canplay", onReady);
         };
@@ -117,7 +123,10 @@ function FeedCard({
     const handleStall = () => {
       if (stallTimer) clearTimeout(stallTimer);
       stallTimer = setTimeout(() => {
-        if (video.paused && isActive) video.play().catch(() => {});
+        if (video.paused && isActive) {
+          video.muted = true;
+          video.play().catch(() => {});
+        }
       }, 500);
     };
     video.addEventListener("stalled", handleStall);
@@ -138,7 +147,15 @@ function FeedCard({
       {/* Video — always rendered, never conditionally hidden */}
       {/* eslint-disable-next-line react/no-unknown-property */}
       <video
-        ref={videoRef}
+        ref={(el) => {
+          videoRef.current = el;
+          // Set the muted property on mount, before any play attempt
+          // (see the autoplay note in the play/pause effect above).
+          if (el) {
+            el.muted = true;
+            el.defaultMuted = true;
+          }
+        }}
         src={tutorial.demoVideoUrl}
         poster={tutorial.thumbnailUrl || undefined}
         className="absolute inset-0 w-full h-full object-cover"
